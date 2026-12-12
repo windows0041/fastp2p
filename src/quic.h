@@ -11,6 +11,7 @@ opq *opq_new(op_socket fd, const struct sockaddr *peer, op_socklen peer_len, int
 opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len,
                       const uint8_t id[OPQ_DIRECT_ID_LEN], const char *tls_host);
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len);
+void opq_set_expected_id(opq *q, const uint8_t id[OPQ_DIRECT_ID_LEN]);
 int opq_is_initial(const uint8_t *packet, size_t length);
 int opq_initial_tunnel_id(const uint8_t *packet, size_t length, uint8_t id[OPQ_DIRECT_ID_LEN]);
 int opq_matches_dcid(const opq *q, const uint8_t *packet, size_t length);

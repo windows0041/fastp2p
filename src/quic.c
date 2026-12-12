@@ -39,7 +39,9 @@ struct opq {
     op_socket fd;
     int server, shared, failed, ready, more_tx, stream_opened;
     int peer_fin, stream_closed;
-    int datagram_allowed, migrate_allowed;
+    int datagram_allowed, migrate_allowed, has_expected_id, asymmetric_rx;
+    uint8_t expected_id[OPQ_DIRECT_ID_LEN];
+    uint64_t conn_created_ns;
     size_t tx_mtu;
     int64_t stream;
     struct sockaddr_storage local, peer;
@@ -381,6 +383,7 @@ static int init_conn(opq *q, const ngtcp2_pkt_hd *first, const uint8_t *direct_i
     }
     if (rv)
         return fail(q, "QUIC connection", rv);
+    q->conn_created_ns = now_ns();
     ngtcp2_conn_set_tls_native_handle(q->conn, q->native_tls);
     return 0;
 }
@@ -450,6 +453,97 @@ opq *opq_dial_listener(op_socket fd, const struct sockaddr *peer, op_socklen pee
 opq *opq_accept_listener(op_socket fd, const struct sockaddr *peer, op_socklen peer_len) {
     return create(fd, peer, peer_len, 1, 1, NULL, NULL);
 }
+void opq_set_expected_id(opq *q, const uint8_t id[OPQ_DIRECT_ID_LEN]) {
+    if (!q || !id)
+        return;
+    memcpy(q->expected_id, id, OPQ_DIRECT_ID_LEN);
+    q->has_expected_id = 1;
+}
+static int extract_v4_bytes(const struct sockaddr *sa, op_socklen len, uint8_t out[4]) {
+    if (!sa || len < (op_socklen)sizeof(struct sockaddr))
+        return 0;
+    if (sa->sa_family == AF_INET && len >= (op_socklen)sizeof(struct sockaddr_in)) {
+        memcpy(out, &((const struct sockaddr_in *)sa)->sin_addr, 4);
+        return 1;
+    }
+    if (sa->sa_family == AF_INET6 && len >= (op_socklen)sizeof(struct sockaddr_in6)) {
+        const uint8_t *b = ((const struct sockaddr_in6 *)sa)->sin6_addr.s6_addr;
+        static const uint8_t v4map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (!memcmp(b, v4map, 12)) {
+            memcpy(out, b + 12, 4);
+            return 1;
+        }
+    }
+    return 0;
+}
+static int same_peer_subnet(const struct sockaddr *a, op_socklen alen, const struct sockaddr *b,
+                            op_socklen blen) {
+    uint8_t av4[4], bv4[4];
+    int ha = extract_v4_bytes(a, alen, av4);
+    int hb = extract_v4_bytes(b, blen, bv4);
+    if (ha && hb)
+        return av4[0] == bv4[0] && av4[1] == bv4[1] && av4[2] == bv4[2];
+    if (ha || hb)
+        return 0;
+    if (a && b && a->sa_family == AF_INET6 && b->sa_family == AF_INET6 &&
+        alen >= (op_socklen)sizeof(struct sockaddr_in6) &&
+        blen >= (op_socklen)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *y = (const struct sockaddr_in6 *)b;
+        return x->sin6_scope_id == y->sin6_scope_id &&
+               !memcmp(&x->sin6_addr, &y->sin6_addr, 8);
+    }
+    return 0;
+}
+static int reset_server_handshake(opq *q) {
+    if (!q || !q->server || q->ready || !q->tls_context)
+        return -1;
+    if (q->conn) {
+        ngtcp2_conn_del(q->conn);
+        q->conn = NULL;
+    }
+    if (q->tls) {
+        SSL_set_app_data(q->tls, NULL);
+        SSL_free(q->tls);
+        q->tls = NULL;
+    }
+    if (q->native_tls) {
+        ngtcp2_crypto_ossl_ctx_del(q->native_tls);
+        q->native_tls = NULL;
+    }
+    q->stream = -1;
+    q->stream_opened = 0;
+    q->more_tx = 0;
+    q->blocked_len = 0;
+    q->blocked_has_dg = 0;
+    q->blocked_peer_len = 0;
+    q->conn_created_ns = 0;
+    q->tls = SSL_new(q->tls_context);
+    if (!q->tls || ngtcp2_crypto_ossl_ctx_new(&q->native_tls, q->tls))
+        return -1;
+    SSL_set_app_data(q->tls, &q->ref);
+    SSL_set_accept_state(q->tls);
+    if (ngtcp2_crypto_ossl_configure_server_session(q->tls))
+        return -1;
+    return 0;
+}
+static int can_retarget_initial(const opq *q, const uint8_t *packet, size_t length,
+                                const struct sockaddr *src, op_socklen src_len) {
+    uint8_t got[OPQ_DIRECT_ID_LEN];
+    if (!q || !q->server || q->ready || !q->has_expected_id || !src ||
+        (size_t)src_len > sizeof(q->peer))
+        return 0;
+    if (q->conn) {
+        uint64_t now = now_ns();
+        if (!q->conn_created_ns || now < q->conn_created_ns + UINT64_C(300000000))
+            return 0;
+    }
+    if (!same_peer_subnet(src, src_len, (const struct sockaddr *)&q->peer, q->peer_len))
+        return 0;
+    if (!opq_initial_tunnel_id(packet, length, got))
+        return 0;
+    return !memcmp(got, q->expected_id, OPQ_DIRECT_ID_LEN);
+}
 int opq_is_initial(const uint8_t *packet, size_t length) {
     ngtcp2_pkt_hd first;
     return length >= 1200 && ngtcp2_pkt_decode_hd_long(&first, packet, length) >= 0 &&
@@ -508,6 +602,29 @@ int opq_matches_dcid(const opq *q, const uint8_t *packet, size_t length) {
     }
     return 0;
 }
+static int client_matches_asymmetric_peer(const opq *q, const uint8_t *packet, size_t length,
+                                          const struct sockaddr *src, op_socklen src_len) {
+    if (!q || q->server || !q->conn || !packet || !length || !src)
+        return 0;
+    if (!same_peer_subnet(src, src_len, (const struct sockaddr *)&q->peer, q->peer_len))
+        return 0;
+    if (packet[0] & 0x80u) {
+        ngtcp2_pkt_hd hd;
+        if (ngtcp2_pkt_decode_hd_long(&hd, packet, length) < 0 || !hd.dcid.datalen)
+            return 0;
+        size_t n = ngtcp2_conn_get_scid(q->conn, NULL);
+        if (!n || n > 16)
+            return 0;
+        ngtcp2_cid scids[16];
+        ngtcp2_conn_get_scid(q->conn, scids);
+        for (size_t i = 0; i < n; ++i)
+            if (scids[i].datalen == hd.dcid.datalen &&
+                !memcmp(scids[i].data, hd.dcid.data, hd.dcid.datalen))
+                return 1;
+        return 0;
+    }
+    return opq_matches_dcid(q, packet, length);
+}
 int opq_peer_endpoint(const opq *q, struct sockaddr_storage *out, op_socklen *out_len) {
     if (!q || !out || !out_len)
         return -1;
@@ -539,8 +656,21 @@ int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct 
     const struct sockaddr *src = peer ? peer : (const struct sockaddr *)&q->peer;
     op_socklen src_len = peer ? peer_len : q->peer_len;
     int same_peer = op_address_equal(src, src_len, (const struct sockaddr *)&q->peer, q->peer_len);
-    if (!same_peer && (!q->ready || !q->migrate_allowed))
-        return 0;
+    int asym = 0;
+    if (!same_peer) {
+        if ((!q->ready || q->asymmetric_rx) &&
+            client_matches_asymmetric_peer(q, packet, length, src, src_len)) {
+            asym = 1;
+        } else if (!q->ready || !q->migrate_allowed) {
+            if (!can_retarget_initial(q, packet, length, src, src_len))
+                return 0;
+            if (q->conn && reset_server_handshake(q))
+                return fail(q, "QUIC retarget reset", 0);
+            memcpy(&q->peer, src, (size_t)src_len);
+            q->peer_len = src_len;
+            same_peer = 1;
+        }
+    }
     if (!q->conn) {
         ngtcp2_pkt_hd first;
         if (length < 1200 || ngtcp2_pkt_decode_hd_long(&first, packet, length) < 0 ||
@@ -549,8 +679,10 @@ int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct 
         if (init_conn(q, &first, NULL))
             return -1;
     }
+    const struct sockaddr *path_peer = asym ? (const struct sockaddr *)&q->peer : src;
+    op_socklen path_peer_len = asym ? q->peer_len : src_len;
     ngtcp2_path path = {{(struct sockaddr *)&q->local, q->local_len},
-                        {(struct sockaddr *)src, src_len},
+                        {(struct sockaddr *)path_peer, path_peer_len},
                         NULL};
     ngtcp2_pkt_info pi = {0};
     int rv = ngtcp2_conn_read_pkt(q->conn, &path, &pi, packet, length, now_ns());
@@ -559,6 +691,8 @@ int opq_receive_from(opq *q, const uint8_t *packet, size_t length, const struct 
             return 0;
         return fail(q, "QUIC packet", rv);
     }
+    if (asym)
+        q->asymmetric_rx = 1;
     sync_authenticated_peer(q);
     return 0;
 }
@@ -606,7 +740,11 @@ static int receive_packets(opq *q) {
                     continue;
                 op_socklen plen = (op_socklen)msgs[b].msg_hdr.msg_namelen;
                 if (!q->ready && !op_address_equal((struct sockaddr *)&peers[b], plen,
-                                                   (struct sockaddr *)&q->peer, q->peer_len))
+                                                   (struct sockaddr *)&q->peer, q->peer_len) &&
+                    !can_retarget_initial(q, bufs[b], (size_t)msgs[b].msg_len,
+                                          (struct sockaddr *)&peers[b], plen) &&
+                    !client_matches_asymmetric_peer(q, bufs[b], (size_t)msgs[b].msg_len,
+                                                    (struct sockaddr *)&peers[b], plen))
                     continue;
                 if (opq_receive_from(q, bufs[b], (size_t)msgs[b].msg_len,
                                      (struct sockaddr *)&peers[b], plen))
@@ -637,7 +775,9 @@ static int receive_packets(opq *q) {
             return fail(q, "QUIC receive", 0);
         }
         if (!q->ready && !op_address_equal((struct sockaddr *)&peer, plen,
-                                           (struct sockaddr *)&q->peer, q->peer_len))
+                                           (struct sockaddr *)&q->peer, q->peer_len) &&
+            !can_retarget_initial(q, packet, (size_t)n, (struct sockaddr *)&peer, plen) &&
+            !client_matches_asymmetric_peer(q, packet, (size_t)n, (struct sockaddr *)&peer, plen))
             continue;
         if (opq_receive_from(q, packet, (size_t)n, (struct sockaddr *)&peer, plen))
             return -1;
@@ -785,6 +925,8 @@ static int flush_packets(opq *q) {
         int rv = send_packet_to(q, dst, dst_len, q->blocked_packet, (size_t)n);
         if (rv < 0)
             return -1;
+        if (rv == 2 && pkt_cap > OPQ_MTU_FALLBACK)
+            pkt_cap = OPQ_MTU_FALLBACK;
         if (rv == 1) {
             if (sent_dg) {
                 q->blocked_dg = *sent_dg;
